@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="google" content="notranslate">
+<title>متجر محمد</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,Tahoma,sans-serif;background:#0f1412;color:#eef3f0;line-height:1.6}
+main{max-width:480px;margin:auto;padding:16px}
+h1{font-size:1.4rem;text-align:center}
+h2{font-size:1.1rem;margin:0 0 8px}
+.card{background:#1a211e;border:1px solid #2b3531;border-radius:14px;padding:16px;margin-bottom:14px}
+input,select,button{width:100%;font:inherit;padding:12px;margin-top:8px;border-radius:10px;border:1px solid #38453f;background:#0f1412;color:inherit}
+button{background:#1f9d6b;border:0;font-weight:bold;cursor:pointer}
+button.alt{background:#2b3531}
+button:disabled{opacity:.5}
+.big{font-size:2rem;font-weight:bold;color:#4fd1a0}
+.muted{color:#9aaba3;font-size:.9rem}
+.row{display:flex;justify-content:space-between;gap:8px;border-top:1px solid #2b3531;padding:8px 0;font-size:.9rem}
+#msg{position:fixed;bottom:12px;right:12px;left:12px;max-width:450px;margin:auto;padding:12px;border-radius:10px;background:#eef3f0;color:#111;text-align:center}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>متجر محمد</h1>
+
+<section id="auth" class="card">
+  <h2>تسجيل الدخول</h2>
+  <form id="authForm">
+    <input id="name" placeholder="الاسم (للحساب الجديد)" autocomplete="name">
+    <input id="email" type="email" placeholder="البريد الإلكتروني" autocomplete="email" required dir="ltr">
+    <input id="password" type="password" placeholder="كلمة السر (6 أحرف على الأقل)" minlength="6" required dir="ltr">
+    <button value="login">دخول</button>
+    <button value="signup" class="alt">إنشاء حساب جديد</button>
+  </form>
+</section>
+
+<div id="app" hidden>
+  <section class="card">
+    <div class="muted">رصيدك</div>
+    <div class="big" id="balance">...</div>
+    <button class="alt" id="refresh">تحديث</button>
+  </section>
+
+  <section class="card">
+    <h2>شحن الرصيد (ليبيانا)</h2>
+    <div>حوّل الرصيد للرقم: <b id="payPhone" dir="ltr">...</b></div>
+    <div class="muted">سعر الدولار: <span id="rate">...</span> دينار رصيد</div>
+    <form id="topupForm">
+      <input id="sender" inputmode="numeric" placeholder="رقمك الذي حوّلت منه" required>
+      <input id="lyd" inputmode="decimal" placeholder="المبلغ المحوّل بالدينار" required>
+      <div class="muted" id="usdPreview"></div>
+      <button>حوّلت، أرسل الطلب</button>
+    </form>
+    <div id="topups"></div>
+  </section>
+
+  <section class="card">
+    <h2>طلب خدمة</h2>
+    <form id="orderForm">
+      <select id="service" required></select>
+      <input id="link" placeholder="رابط الحساب أو المنشور" required dir="ltr">
+      <input id="qty" inputmode="numeric" placeholder="الكمية" required>
+      <div class="muted" id="totalPreview"></div>
+      <button>اطلب الآن</button>
+    </form>
+  </section>
+
+  <section class="card"><h2>طلباتي</h2><div id="orders"></div></section>
+  <button class="alt" id="logout">تسجيل الخروج</button>
+</div>
+</main>
+<div id="msg" hidden></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+const db = supabase.createClient(
+  'https://hbalnxgxdyaugfcsnyvz.supabase.co',
+  'sb_publishable_T3CbK81agwI4x8d4gwDzfA_kdGoCnf8'
+);
+const $ = id => document.getElementById(id);
+const num = v => Number(String(v).trim()
+  .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+  .replace(/[٫,]/g, '.'));
+const digits = v => String(v).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/\D/g, '');
+const STATUS = {pending:'قيد الانتظار', processing:'قيد التنفيذ', completed:'مكتمل',
+  cancelled:'ملغي', approved:'تمت الموافقة', rejected:'مرفوض'};
+let services = [], rate = null, timer;
+
+function say(text) {
+  $('msg').textContent = text;
+  $('msg').hidden = false;
+  clearTimeout(timer);
+  timer = setTimeout(() => $('msg').hidden = true, 5000);
+}
+
+function list(id, rows, label) {
+  $(id).replaceChildren(...rows.map(r => {
+    const div = document.createElement('div');
+    div.className = 'row';
+    for (const t of [label(r), STATUS[r.status] || r.status]) {
+      const s = document.createElement('span');
+      s.textContent = t;
+      div.append(s);
+    }
+    return div;
+  }));
+  if (!rows.length) $(id).textContent = 'لا يوجد بعد';
+}
+
+async function load() {
+  const [w, s, v, o, t] = await Promise.all([
+    db.from('wallets').select('balance_usd').maybeSingle(),
+    db.from('settings').select('lyd_per_usd,pay_phone').maybeSingle(),
+    db.from('services').select('id,platform,service_name,price_usd').eq('active', true).order('id'),
+    db.from('orders').select('id,quantity,total_usd,status').order('id', {ascending:false}).limit(20),
+    db.from('topup_requests').select('id,amount_lyd,amount_usd,status').order('id', {ascending:false}).limit(5)
+  ]);
+  const failed = [w, s, v, o, t].find(r => r.error);
+  if (failed) say(failed.error.message);
+
+  $('balance').textContent = w.data ? '$' + Number(w.data.balance_usd).toFixed(2) : '—';
+  rate = s.data && s.data.lyd_per_usd ? Number(s.data.lyd_per_usd) : null;
+  $('rate').textContent = rate ?? '—';
+  $('payPhone').textContent = s.data?.pay_phone ?? '—';
+
+  services = v.data || [];
+  const selected = $('service').value;
+  $('service').replaceChildren(...services.map(x =>
+    new Option(`${x.platform} - ${x.service_name} ($${Number(x.price_usd)} لكل 1000)`, x.id)));
+  if (services.some(x => String(x.id) === selected)) $('service').value = selected;
+
+  list('orders', o.data || [], r => `#${r.id} • ${r.quantity} • $${r.total_usd}`);
+  list('topups', t.data || [], r => `#${r.id} • ${r.amount_lyd} د.ل = $${r.amount_usd}`);
+  preview();
+}
+
+function preview() {
+  const lyd = num($('lyd').value);
+  $('usdPreview').textContent = rate && lyd > 0
+    ? 'سينزل لك تقريباً: $' + (Math.floor(lyd / rate * 100 + 1e-9) / 100).toFixed(2) : '';
+  const s = services.find(x => String(x.id) === $('service').value);
+  const q = num($('qty').value);
+  $('totalPreview').textContent = s && q > 0
+    ? 'الإجمالي: $' + (Math.ceil(s.price_usd * q / 1000 * 100 - 1e-9) / 100).toFixed(2) : '';
+}
+['lyd','qty','service'].forEach(id => $(id).addEventListener('input', preview));
+
+async function run(form, action) {
+  const buttons = form.querySelectorAll('button');
+  buttons.forEach(b => b.disabled = true);
+  try { await action(); }
+  catch (e) { say(e.message); }
+  finally { buttons.forEach(b => b.disabled = false); }
+}
+
+$('authForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const signup = e.submitter?.value === 'signup';
+  const email = $('email').value.trim(), password = $('password').value;
+  run(e.target, async () => {
+    const {data, error} = signup
+      ? await db.auth.signUp({email, password, options:{data:{full_name:$('name').value.trim()}}})
+      : await db.auth.signInWithPassword({email, password});
+    if (error) throw error;
+    if (signup && !data.session) say('تم إنشاء الحساب، أكّد بريدك ثم سجّل الدخول');
+  });
+});
+
+$('topupForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const phone = digits($('sender').value), amount = num($('lyd').value);
+  if (!/^09[24]\d{7}$/.test(phone)) return say('اكتب رقم ليبيانا صحيح (092 أو 094)');
+  if (!(amount > 0)) return say('اكتب مبلغ صحيح');
+  run(e.target, async () => {
+    const {data, error} = await db.rpc('request_topup', {p_amount_lyd: amount, p_sender_phone: phone});
+    if (error) throw error;
+    e.target.reset();
+    say(`تم إرسال طلب الشحن رقم ${data}`);
+    await load();
+  });
+});
+
+$('orderForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const q = num($('qty').value);
+  if (!Number.isInteger(q) || q <= 0) return say('اكتب كمية صحيحة');
+  run(e.target, async () => {
+    const {data, error} = await db.rpc('place_order', {
+      p_service_id: Number($('service').value),
+      p_account_link: $('link').value.trim(),
+      p_quantity: q
+    });
+    if (error) throw error;
+    e.target.reset();
+    say(`تم تسجيل طلبك رقم ${data}`);
+    await load();
+  });
+});
+
+$('refresh').onclick = load;
+$('logout').onclick = () => db.auth.signOut();
+
+db.auth.onAuthStateChange((event, session) => {
+  $('auth').hidden = !!session;
+  $('app').hidden = !session;
+  if (session && event !== 'TOKEN_REFRESHED') setTimeout(load, 0);
+});
+</script>
+</body>
+</html>
